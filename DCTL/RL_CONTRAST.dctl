@@ -1,0 +1,312 @@
+// =============================================================================
+//  RL_CONTRAST.dctl
+//  Zone-based contrast shaping for log footage.
+//
+//  Everything is positioned in scene terms, so each control lands on the same
+//  part of the picture whichever space is selected:
+//      black = scene-linear 0.0
+//      grey  = scene-linear 0.18
+//      peak  = Highlight Pin, in stops over grey
+//
+//  Shadows (Fill, Shadow Contrast, Blacks) work in scene-linear light as a
+//  neutral gain / offset. Highlights (Peak, Highlight Contrast) are a shift
+//  in the selected space's log encoding, added equally to R, G and B (a pure
+//  gain in linear light). Hue and chromaticity hold throughout.
+//
+//  Processing order: Fill -> Shadow Contrast -> Blacks -> highlight curve.
+//  All controls at default = exact pass-through.
+// =============================================================================
+
+DEFINE_UI_PARAMS(color_space, Color Space, DCTLUI_COMBO_BOX, 0, {CS_ACESCCT, CS_LOGC3, CS_CINEON, CS_DWG}, {ACEScct, ARRI LogC3, Cineon Log, DaVinci Intermediate})
+
+// Highlight Pin: where the highlight pin sits, in stops over middle grey.
+// Set it to where the shot's highlights actually peak.
+DEFINE_UI_PARAMS(hi_pin, Highlight Pin, DCTLUI_SLIDER_FLOAT, 6.0f, 2.0f, 8.0f, 0.05f)
+
+// Highlight Peak: gain on the top of the range. Moves the peak up/down,
+// fading to nothing at middle grey.
+DEFINE_UI_PARAMS(hi_peak, Highlight Peak, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+// Highlight Contrast: pinned at the peak. Positive steepens the curve under
+// the peak, pulling the upper mids down without moving the peak itself.
+DEFINE_UI_PARAMS(hi_contrast, Highlight Contrast, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+// Fill: soft shadow fill. Lifts the lower mids (peak 2.5 stops under grey)
+// while leaving middle grey and the deepest blacks where they are. Negative
+// values take the same amount of light back out.
+DEFINE_UI_PARAMS(fill_amount, Fill, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+// Shadow Contrast: pinned at true black (scene-linear 0). Positive pulls the
+// shadows down, blending softly into middle grey; negative opens them up.
+DEFINE_UI_PARAMS(lo_contrast, Shadow Contrast, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+// Blacks: moves the black point up/down with a linear-light offset (like
+// flare), fading to nothing at middle grey.
+DEFINE_UI_PARAMS(blacks, Blacks, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+
+// ---------------------------------------------------------------------------
+// TRANSFER FUNCTIONS — log <-> scene-linear (as RL_DyePrint, except Cineon
+// below black — see note there)
+// ---------------------------------------------------------------------------
+
+// --- ACEScct (S-2016-001) ---
+__DEVICE__ float ACEScct_to_lin(float v) {
+    return (v <= 0.155251141552511f)
+        ? (v - 0.0729055341958355f) / 10.5402377416672f
+        : _exp2f(v * 17.52f - 9.72f);
+}
+
+__DEVICE__ float lin_to_ACEScct(float v) {
+    return (v <= 0.0078125f)
+        ? 10.5402377416672f * v + 0.0729055341958355f
+        : (_log2f(_fmaxf(v, 1e-10f)) + 9.72f) / 17.52f;
+}
+
+// --- ARRI LogC3 (EI 800) ---
+__DEVICE__ float LogC3_to_lin(float v) {
+    const float cut = 0.010591f;
+    const float a   = 5.555556f;
+    const float b   = 0.052272f;
+    const float c   = 0.247190f;
+    const float d   = 0.385537f;
+    const float e   = 5.367655f;
+    const float f   = 0.092809f;
+    const float enc_cut = e * cut + f;
+
+    return (v > enc_cut)
+        ? (_exp10f((v - d) / c) - b) / a
+        : (v - f) / e;
+}
+
+__DEVICE__ float lin_to_LogC3(float v) {
+    const float cut = 0.010591f;
+    const float a   = 5.555556f;
+    const float b   = 0.052272f;
+    const float c   = 0.247190f;
+    const float d   = 0.385537f;
+    const float e   = 5.367655f;
+    const float f   = 0.092809f;
+
+    return (v > cut)
+        ? c * _log10f(_fmaxf(a * v + b, 1e-10f)) + d
+        : e * v + f;
+}
+
+// --- Cineon Log (black 95, white 685, 0.6 gamma; Rec.709 primaries assumed) ---
+// Below black (code 95 / linear 0) the curve is continued as a straight line
+// with the slope it has at black, in both directions. The raw log formula has
+// no encoding for linear values under -0.0109, which a negative Blacks offset
+// can produce.
+__DEVICE__ float Cineon_to_lin(float v) {
+    const float CIN_BLACK = 0.0107977516f;
+    const float CIN_B_ENC = 0.0928641251f;  // 95 / 1023
+    const float CIN_SLOPE = 11.6676f;       // d(code)/d(lin) at black
+    return (v < CIN_B_ENC)
+        ? (v - CIN_B_ENC) / CIN_SLOPE
+        : (_exp10f((v * 1023.0f - 685.0f) / 300.0f) - CIN_BLACK) / (1.0f - CIN_BLACK);
+}
+
+__DEVICE__ float lin_to_Cineon(float v) {
+    const float CIN_BLACK = 0.0107977516f;
+    const float CIN_B_ENC = 0.0928641251f;
+    const float CIN_SLOPE = 11.6676f;
+    return (v < 0.0f)
+        ? CIN_B_ENC + v * CIN_SLOPE
+        : (_log10f(v * (1.0f - CIN_BLACK) + CIN_BLACK) * 300.0f + 685.0f) / 1023.0f;
+}
+
+// --- DaVinci Intermediate ---
+__DEVICE__ float DI_to_lin(float v) {
+    const float DI_A       = 0.0075f;
+    const float DI_B       = 7.0f;
+    const float DI_C       = 0.07329248f;
+    const float DI_M       = 10.44426855f;
+    const float DI_LOG_CUT = 0.02740668f;
+
+    return (v <= DI_LOG_CUT)
+        ? v / DI_M
+        : _exp2f(v / DI_C - DI_B) - DI_A;
+}
+
+__DEVICE__ float lin_to_DI(float v) {
+    const float DI_A       = 0.0075f;
+    const float DI_B       = 7.0f;
+    const float DI_C       = 0.07329248f;
+    const float DI_M       = 10.44426855f;
+    const float DI_LIN_CUT = 0.00262409f;
+
+    return (v <= DI_LIN_CUT)
+        ? v * DI_M
+        : (_log2f(_fmaxf(v + DI_A, 1e-10f)) + DI_B) * DI_C;
+}
+
+// Selected-space dispatch
+__DEVICE__ float cs_to_lin(float v, int cs) {
+    if (cs == CS_LOGC3)  return LogC3_to_lin(v);
+    if (cs == CS_CINEON) return Cineon_to_lin(v);
+    if (cs == CS_DWG)    return DI_to_lin(v);
+    return ACEScct_to_lin(v);
+}
+
+__DEVICE__ float lin_to_cs(float v, int cs) {
+    if (cs == CS_LOGC3)  return lin_to_LogC3(v);
+    if (cs == CS_CINEON) return lin_to_Cineon(v);
+    if (cs == CS_DWG)    return lin_to_DI(v);
+    return lin_to_ACEScct(v);
+}
+
+
+// ---------------------------------------------------------------------------
+// HIGHLIGHT CURVE SHAPES — x is the normalised distance from middle grey (0)
+// to the highlight pin (1).
+// ---------------------------------------------------------------------------
+
+// Edge gain: 0 with zero slope at grey, 1 at the pin. Straight-line
+// continuation past the pin so over-range values stay monotonic.
+__DEVICE__ float shape_edge(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 2.0f * x - 1.0f;
+    return x * x;
+}
+
+// Pinned contrast: 0 at the pin and 0 with zero slope at grey, with a soft
+// bump in between (max at 2/3 of the way to the pin). Slope at the pin is -1,
+// continued as a straight line past it.
+__DEVICE__ float shape_contrast(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f - x;
+    return x * x * (1.0f - x);
+}
+
+
+// ---------------------------------------------------------------------------
+// MAIN TRANSFORM
+// ---------------------------------------------------------------------------
+
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
+{
+    const float GREY = 0.18f;
+
+    // Highlight strengths, per unit of slider (sliders run -2 .. 2).
+    // Chosen so the highlight curve stays monotonic at every combination of
+    // slider extremes (minimum slope 0.1).
+    const float EDGE_AMT       = 0.12f;  // peak travel, as a fraction of the zone
+    const float CONTRAST_STEEP = 1.10f;  // positive: steepens the curve at the pin
+    const float CONTRAST_FLAT  = 0.20f;  // negative: flattens the curve at the pin
+
+    // Shadow strengths, per unit of slider.
+    const float FILL_AMT    = 0.60f;  // stops of lift at the centre of the bell (must stay under 0.71 for monotonic at 2)
+    const float FILL_CENTRE = 2.5f;   // stops below grey where the fill peaks
+    const float SC_DARKEN  = 0.50f;   // added log-log slope in the deep shadows
+    const float SC_OPEN    = 0.30f;   // removed log-log slope (times 2 must stay < 1)
+    const float SC_SOFT    = 2.0f;    // stops below grey over which contrast eases in
+    const float SC_MAX     = 12.0f;   // stops below grey where the gain stops growing
+    const float BLACKS_AMT = 0.006f;  // linear-light offset at black (max 0.09 for monotonic)
+
+    // -----------------------------------------------------------------------
+    // 1. Scene-linear, and a brightness measure to drive the curve.
+    //    Luma uses the AP1 luminance weights (0.2722, 0.6741, 0.0537) carried
+    //    through each native-gamut -> AP1 matrix from RL_DyePrint. The wide
+    //    gamuts have a negative blue weight, so a saturated blue can read as
+    //    zero luma; the floor of 10% of the largest channel stops such a
+    //    colour being treated as black. Neutrals are unaffected by the floor.
+    // -----------------------------------------------------------------------
+    float r_lin = cs_to_lin(p_R, color_space);
+    float g_lin = cs_to_lin(p_G, color_space);
+    float b_lin = cs_to_lin(p_B, color_space);
+
+    float wr, wg, wb;
+    if (color_space == CS_LOGC3) {          // ARRI Wide Gamut 3
+        wr = 0.296288f;  wg = 0.824335f;  wb = -0.120624f;
+    } else if (color_space == CS_DWG) {     // DaVinci Wide Gamut
+        wr = 0.279474f;  wg = 0.873889f;  wb = -0.153363f;
+    } else if (color_space == CS_CINEON) {  // Rec.709
+        wr = 0.215344f;  wg = 0.716000f;  wb = 0.068658f;
+    } else {                                // AP1
+        wr = 0.2722f;    wg = 0.6741f;    wb = 0.0537f;
+    }
+    float luma = wr * r_lin + wg * g_lin + wb * b_lin;
+    luma = _fmaxf(luma, 0.1f * _fmaxf(r_lin, _fmaxf(g_lin, b_lin)));
+    luma = _fmaxf(luma, 0.0f);
+
+    // -----------------------------------------------------------------------
+    // 2. Fill — a bell-shaped neutral gain in linear light, centred in the
+    //    lower mids. With x = stops below grey and u = x / FILL_CENTRE the
+    //    lift is u^3 * exp(3 * (1 - u)) stops: zero (value, slope and
+    //    curvature) at grey, full at FILL_CENTRE, fading back out toward
+    //    black so the deepest blacks and their noise are left alone. Grey and
+    //    everything above it do not move.
+    // -----------------------------------------------------------------------
+    float gain = 1.0f;
+
+    if (fill_amount != 0.0f && luma < GREY) {
+        float u    = -_log2f(_fmaxf(luma, 1e-10f) / GREY) / FILL_CENTRE;
+        float bell = u * u * u * _expf(3.0f * (1.0f - u));
+        gain = _exp2f(fill_amount * FILL_AMT * bell);
+    }
+    float y = luma * gain;
+
+    // -----------------------------------------------------------------------
+    // 3. Shadow Contrast — a power-law gain below grey, in linear light.
+    //    With x = stops below grey, the shift is -c * x^2 / (x + SC_SOFT)
+    //    stops: zero value and zero slope at grey, easing over SC_SOFT stops
+    //    into a constant extra log-log slope of c. Black (linear 0) stays at
+    //    0 by construction, so the pin is exact and the curve cannot fold.
+    // -----------------------------------------------------------------------
+    if (lo_contrast != 0.0f && y < GREY) {
+        float c = lo_contrast * ((lo_contrast > 0.0f) ? SC_DARKEN : SC_OPEN);
+        float x = _fminf(-_log2f(_fmaxf(y, 1e-10f) / GREY), SC_MAX);
+        float sc_gain = _exp2f(-c * x * x / (x + SC_SOFT));
+        gain *= sc_gain;
+        y    *= sc_gain;
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Blacks — a neutral linear-light offset, full strength at black and
+    //    fading to zero (value and slope) at grey.
+    // -----------------------------------------------------------------------
+    float offset = 0.0f;
+
+    if (blacks != 0.0f && y < GREY) {
+        float w = 1.0f - y / GREY;
+        offset = blacks * BLACKS_AMT * w * w;
+        y += offset;
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Apply the shadow gain / offset and re-encode. Sub-black (negative)
+    //    channels take the offset but not the gain: scaling them would move
+    //    them the wrong way relative to black.
+    // -----------------------------------------------------------------------
+    float r_enc = p_R;
+    float g_enc = p_G;
+    float b_enc = p_B;
+
+    if (gain != 1.0f || offset != 0.0f) {
+        r_enc = lin_to_cs(((r_lin > 0.0f) ? r_lin * gain : r_lin) + offset, color_space);
+        g_enc = lin_to_cs(((g_lin > 0.0f) ? g_lin * gain : g_lin) + offset, color_space);
+        b_enc = lin_to_cs(((b_lin > 0.0f) ? b_lin * gain : b_lin) + offset, color_space);
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Highlight curve — a log-domain shift computed from luma, between
+    //    grey (t = 0) and the Highlight Pin (t = 1), both placed at their
+    //    code values in the selected space. The contrast shape is zero at
+    //    the pin, so Highlight Peak alone decides where the pin lands.
+    // -----------------------------------------------------------------------
+    float shift = 0.0f;
+
+    if (y > GREY) {
+        float enc_grey = lin_to_cs(GREY, color_space);
+        float enc_peak = lin_to_cs(GREY * _exp2f(hi_pin), color_space);
+        float hi_range = enc_peak - enc_grey;
+
+        float t    = (lin_to_cs(y, color_space) - enc_grey) / hi_range;
+        float hi_k = (hi_contrast >= 0.0f) ? CONTRAST_STEEP : CONTRAST_FLAT;
+
+        shift = hi_range * (hi_peak * EDGE_AMT * shape_edge(t) - hi_contrast * hi_k * shape_contrast(t));
+    }
+
+    return make_float3(r_enc + shift, g_enc + shift, b_enc + shift);
+}
