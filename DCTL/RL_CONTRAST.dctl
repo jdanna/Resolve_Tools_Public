@@ -7,6 +7,8 @@
 //      black = scene-linear 0.0
 //      grey  = scene-linear 0.18
 //      peak  = Highlight Pin, in stops over grey
+//  The two Rolloff controls move the point where the highlight and shadow
+//  curves fade out, away from grey, to make them wider/softer or tighter.
 //
 //  Shadows (Fill, Shadow Contrast, Blacks) work in scene-linear light as a
 //  neutral gain / offset. Highlights (Peak, Highlight Contrast) are a shift
@@ -43,6 +45,30 @@ DEFINE_UI_PARAMS(lo_contrast, Shadow Contrast, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f,
 // Blacks: moves the black point up/down with a linear-light offset (like
 // flare), fading to nothing at middle grey.
 DEFINE_UI_PARAMS(blacks, Blacks, DCTLUI_SLIDER_FLOAT, 0.0f, -2.0f, 2.0f, 0.005f)
+
+// Highlight Rolloff: how far Highlight Peak / Highlight Contrast reach down
+// before they fade out. 0 = fade out at middle grey. Positive moves the fade
+// point that many stops below grey (wider, softer curve); negative moves it
+// above grey (tighter curve, held closer to the pin).
+DEFINE_UI_PARAMS(hi_rolloff, Highlight Rolloff, DCTLUI_SLIDER_FLOAT, 0.0f, -1.0f, 3.0f, 0.05f)
+
+// Shadow Rolloff: the same for Fill / Shadow Contrast / Blacks — the top
+// edge of all three. 0 = fade out at middle grey. Positive moves the fade
+// point that many stops above grey (wider, softer curve); negative moves it
+// below grey (tighter curve).
+DEFINE_UI_PARAMS(lo_rolloff, Shadow Rolloff, DCTLUI_SLIDER_FLOAT, 0.0f, -1.0f, 3.0f, 0.05f)
+
+// Show Curve: draws the actual tone curve (for a neutral ramp, normalised to
+// the selected space: black to code value 1.0 on both axes) in the lower-left
+// of the frame.
+// Burned into the image — turn it off before rendering.
+DEFINE_UI_PARAMS(show_curve, Show Curve, DCTLUI_CHECK_BOX, 0)
+
+// Shot Aspect: the aspect ratio of the picture (e.g. 2.39), used to place
+// and size the graph inside the picture when the shot does not fill the
+// timeline frame. A DCTL is only told the frame size, not the shot's, so it
+// has to be entered. 0 = the shot fills the frame.
+DEFINE_UI_PARAMS(shot_aspect, Shot Aspect, DCTLUI_SLIDER_FLOAT, 0.0f, 0.0f, 4.0f, 0.01f)
 
 
 // ---------------------------------------------------------------------------
@@ -181,10 +207,16 @@ __DEVICE__ float shape_contrast(float x) {
 
 
 // ---------------------------------------------------------------------------
-// MAIN TRANSFORM
+// THE GRADE — one pixel in, one pixel out, in the selected space's encoding.
+// UI values are passed in so the curve overlay can evaluate the same code.
+//   cs = Color Space        pin   = Highlight Pin      peak  = Highlight Peak
+//   hcon = Highlight Contrast     fill  = Fill         scon  = Shadow Contrast
+//   blk = Blacks            hroll = Highlight Rolloff  lroll = Shadow Rolloff
 // ---------------------------------------------------------------------------
 
-__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
+__DEVICE__ float3 contrast_shape(float p_R, float p_G, float p_B, int cs,
+                                 float pin, float peak, float hcon, float fill,
+                                 float scon, float blk, float hroll, float lroll)
 {
     const float GREY = 0.18f;
 
@@ -202,7 +234,8 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
     const float SC_OPEN    = 0.30f;   // removed log-log slope (times 2 must stay < 1)
     const float SC_SOFT    = 2.0f;    // stops below grey over which contrast eases in
     const float SC_MAX     = 12.0f;   // stops below grey where the gain stops growing
-    const float BLACKS_AMT = 0.006f;  // linear-light offset at black (max 0.09 for monotonic)
+    const float BLACKS_AMT = 0.006f;  // linear-light offset at black (times 2 must stay under half the
+                                      // tightest shadow fade point, 0.045, for monotonic)
 
     // -----------------------------------------------------------------------
     // 1. Scene-linear, and a brightness measure to drive the curve.
@@ -212,16 +245,16 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
     //    zero luma; the floor of 10% of the largest channel stops such a
     //    colour being treated as black. Neutrals are unaffected by the floor.
     // -----------------------------------------------------------------------
-    float r_lin = cs_to_lin(p_R, color_space);
-    float g_lin = cs_to_lin(p_G, color_space);
-    float b_lin = cs_to_lin(p_B, color_space);
+    float r_lin = cs_to_lin(p_R, cs);
+    float g_lin = cs_to_lin(p_G, cs);
+    float b_lin = cs_to_lin(p_B, cs);
 
     float wr, wg, wb;
-    if (color_space == CS_LOGC3) {          // ARRI Wide Gamut 3
+    if (cs == CS_LOGC3) {          // ARRI Wide Gamut 3
         wr = 0.296288f;  wg = 0.824335f;  wb = -0.120624f;
-    } else if (color_space == CS_DWG) {     // DaVinci Wide Gamut
+    } else if (cs == CS_DWG) {     // DaVinci Wide Gamut
         wr = 0.279474f;  wg = 0.873889f;  wb = -0.153363f;
-    } else if (color_space == CS_CINEON) {  // Rec.709
+    } else if (cs == CS_CINEON) {  // Rec.709
         wr = 0.215344f;  wg = 0.716000f;  wb = 0.068658f;
     } else {                                // AP1
         wr = 0.2722f;    wg = 0.6741f;    wb = 0.0537f;
@@ -232,31 +265,39 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
 
     // -----------------------------------------------------------------------
     // 2. Fill — a bell-shaped neutral gain in linear light, centred in the
-    //    lower mids. With x = stops below grey and u = x / FILL_CENTRE the
+    //    lower mids. With x = stops below the shadow fade point (grey, moved
+    //    by Shadow Rolloff) and u = x / (distance to the bell's centre), the
     //    lift is u^3 * exp(3 * (1 - u)) stops: zero (value, slope and
-    //    curvature) at grey, full at FILL_CENTRE, fading back out toward
-    //    black so the deepest blacks and their noise are left alone. Grey and
-    //    everything above it do not move.
+    //    curvature) at the fade point, full at the centre, fading back out
+    //    toward black so the deepest blacks and their noise are left alone.
+    //    Shadow Rolloff moves only the top edge: the centre stays
+    //    FILL_CENTRE stops under grey and the side toward black keeps its
+    //    width. When the top edge is tightened the lift is scaled down with
+    //    it, which keeps the curve monotonic.
     // -----------------------------------------------------------------------
+    float lo_start = GREY * _exp2f(lroll);
     float gain = 1.0f;
 
-    if (fill_amount != 0.0f && luma < GREY) {
-        float u    = -_log2f(_fmaxf(luma, 1e-10f) / GREY) / FILL_CENTRE;
+    if (fill != 0.0f && luma < lo_start) {
+        float rise = FILL_CENTRE + lroll;   // stops from fade point to centre
+        float x    = -_log2f(_fmaxf(luma, 1e-10f) / lo_start);
+        float u    = (x < rise) ? x / rise : 1.0f + (x - rise) / FILL_CENTRE;
         float bell = u * u * u * _expf(3.0f * (1.0f - u));
-        gain = _exp2f(fill_amount * FILL_AMT * bell);
+        gain = _exp2f(fill * FILL_AMT * _fminf(rise / FILL_CENTRE, 1.0f) * bell);
     }
     float y = luma * gain;
 
     // -----------------------------------------------------------------------
-    // 3. Shadow Contrast — a power-law gain below grey, in linear light.
-    //    With x = stops below grey, the shift is -c * x^2 / (x + SC_SOFT)
-    //    stops: zero value and zero slope at grey, easing over SC_SOFT stops
-    //    into a constant extra log-log slope of c. Black (linear 0) stays at
-    //    0 by construction, so the pin is exact and the curve cannot fold.
+    // 3. Shadow Contrast — a power-law gain in linear light below the shadow
+    //    fade point (grey, moved by Shadow Rolloff). With x = stops below the
+    //    fade point, the shift is -c * x^2 / (x + SC_SOFT) stops: zero value
+    //    and zero slope at the fade point, easing over SC_SOFT stops into a
+    //    constant extra log-log slope of c. Black (linear 0) stays at 0 by
+    //    construction, so the pin is exact and the curve cannot fold.
     // -----------------------------------------------------------------------
-    if (lo_contrast != 0.0f && y < GREY) {
-        float c = lo_contrast * ((lo_contrast > 0.0f) ? SC_DARKEN : SC_OPEN);
-        float x = _fminf(-_log2f(_fmaxf(y, 1e-10f) / GREY), SC_MAX);
+    if (scon != 0.0f && y < lo_start) {
+        float c = scon * ((scon > 0.0f) ? SC_DARKEN : SC_OPEN);
+        float x = _fminf(-_log2f(_fmaxf(y, 1e-10f) / lo_start), SC_MAX);
         float sc_gain = _exp2f(-c * x * x / (x + SC_SOFT));
         gain *= sc_gain;
         y    *= sc_gain;
@@ -264,13 +305,13 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
 
     // -----------------------------------------------------------------------
     // 4. Blacks — a neutral linear-light offset, full strength at black and
-    //    fading to zero (value and slope) at grey.
+    //    fading to zero (value and slope) at the shadow fade point.
     // -----------------------------------------------------------------------
     float offset = 0.0f;
 
-    if (blacks != 0.0f && y < GREY) {
-        float w = 1.0f - y / GREY;
-        offset = blacks * BLACKS_AMT * w * w;
+    if (blk != 0.0f && y < lo_start) {
+        float w = 1.0f - y / lo_start;
+        offset = blk * BLACKS_AMT * w * w;
         y += offset;
     }
 
@@ -284,29 +325,125 @@ __DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p
     float b_enc = p_B;
 
     if (gain != 1.0f || offset != 0.0f) {
-        r_enc = lin_to_cs(((r_lin > 0.0f) ? r_lin * gain : r_lin) + offset, color_space);
-        g_enc = lin_to_cs(((g_lin > 0.0f) ? g_lin * gain : g_lin) + offset, color_space);
-        b_enc = lin_to_cs(((b_lin > 0.0f) ? b_lin * gain : b_lin) + offset, color_space);
+        r_enc = lin_to_cs(((r_lin > 0.0f) ? r_lin * gain : r_lin) + offset, cs);
+        g_enc = lin_to_cs(((g_lin > 0.0f) ? g_lin * gain : g_lin) + offset, cs);
+        b_enc = lin_to_cs(((b_lin > 0.0f) ? b_lin * gain : b_lin) + offset, cs);
     }
 
     // -----------------------------------------------------------------------
     // 6. Highlight curve — a log-domain shift computed from luma, between
-    //    grey (t = 0) and the Highlight Pin (t = 1), both placed at their
-    //    code values in the selected space. The contrast shape is zero at
-    //    the pin, so Highlight Peak alone decides where the pin lands.
+    //    the highlight fade point (t = 0: grey, moved by Highlight Rolloff)
+    //    and the Highlight Pin (t = 1), both placed at their code values in
+    //    the selected space. The contrast shape is zero at the pin, so
+    //    Highlight Peak alone decides where the pin lands.
+    //    Strength is scaled to the grey-to-pin distance, so widening the
+    //    curve spreads the same move over more range (gentler slopes) and
+    //    does not change how far the pin travels. When the curve is tightened
+    //    the strength follows the shorter range, which keeps it monotonic.
     // -----------------------------------------------------------------------
     float shift = 0.0f;
+    float hi_start = GREY * _exp2f(-hroll);
 
-    if (y > GREY) {
-        float enc_grey = lin_to_cs(GREY, color_space);
-        float enc_peak = lin_to_cs(GREY * _exp2f(hi_pin), color_space);
-        float hi_range = enc_peak - enc_grey;
+    if (y > hi_start) {
+        float enc_start = lin_to_cs(hi_start, cs);
+        float enc_peak  = lin_to_cs(GREY * _exp2f(pin), cs);
+        float hi_range  = enc_peak - enc_start;
+        float hi_amp    = _fminf(enc_peak - lin_to_cs(GREY, cs), hi_range);
 
-        float t    = (lin_to_cs(y, color_space) - enc_grey) / hi_range;
-        float hi_k = (hi_contrast >= 0.0f) ? CONTRAST_STEEP : CONTRAST_FLAT;
+        float t    = (lin_to_cs(y, cs) - enc_start) / hi_range;
+        float hi_k = (hcon >= 0.0f) ? CONTRAST_STEEP : CONTRAST_FLAT;
 
-        shift = hi_range * (hi_peak * EDGE_AMT * shape_edge(t) - hi_contrast * hi_k * shape_contrast(t));
+        shift = hi_amp * (peak * EDGE_AMT * shape_edge(t) - hcon * hi_k * shape_contrast(t));
     }
 
     return make_float3(r_enc + shift, g_enc + shift, b_enc + shift);
+}
+
+
+// ---------------------------------------------------------------------------
+// MAIN TRANSFORM
+// ---------------------------------------------------------------------------
+
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B)
+{
+    float3 out = contrast_shape(p_R, p_G, p_B, color_space, hi_pin, hi_peak, hi_contrast,
+                                fill_amount, lo_contrast, blacks, hi_rolloff, lo_rolloff);
+
+    // -----------------------------------------------------------------------
+    // Curve overlay — a graph in the lower-left of the frame (input across,
+    // output up). Both axes are normalised to the selected space: 0 is its
+    // black (the code value of scene-linear 0) and 1 is its code value 1.0,
+    // so the curve starts in the corner in every space. The curve is the
+    // grade itself evaluated on a neutral ramp. Also drawn: the unity
+    // diagonal, and vertical markers at middle grey and the Highlight Pin.
+    // -----------------------------------------------------------------------
+    if (show_curve) {
+        // The picture's rectangle inside the frame: the shot, at Shot
+        // Aspect, fitted to the frame and centred. The graph's position and
+        // size are all taken from that rectangle, so it sits in the lower-
+        // left of the picture itself, not of the frame.
+        float fw = (float)p_Width;
+        float fh = (float)p_Height;
+        float pw = fw;
+        float ph = fh;
+        if (shot_aspect > 0.0f) {
+            if (shot_aspect > fw / fh) ph = fw / shot_aspect;   // letterboxed
+            else                       pw = fh * shot_aspect;   // pillarboxed
+        }
+        float pic_left   = 0.5f * (fw - pw);
+        float pic_bottom = 0.5f * (fh + ph);     // y of the picture's bottom edge
+
+        float size_y = 0.45f * ph;               // graph height
+        float size_x = 0.60f * ph;               // graph width
+        float margin = 0.05f * ph;
+        float gx = ((float)p_X + 0.5f - (pic_left + margin)) / size_x;
+        float gy = (pic_bottom - margin - ((float)p_Y + 0.5f)) / size_y;
+
+        if (gx >= 0.0f && gx <= 1.0f && gy >= 0.0f && gy <= 1.0f) {
+            float px = 1.0f / size_x;                  // one pixel across, in graph units
+            float th = _fmaxf(0.004f, 1.0f / size_y);  // half line thickness (vertical)
+
+            // Overlay tones, as code values of fixed scene-linear levels so
+            // they look the same in every space.
+            float c_back = lin_to_cs(0.012f, color_space);
+            float c_dim  = lin_to_cs(0.06f,  color_space);
+            float c_line = lin_to_cs(1.5f,   color_space);
+
+            // Dimmed backdrop
+            out.x = out.x + (c_back - out.x) * 0.75f;
+            out.y = out.y + (c_back - out.y) * 0.75f;
+            out.z = out.z + (c_back - out.z) * 0.75f;
+
+            // Graph units <-> code values of the selected space
+            float e_black = lin_to_cs(0.0f, color_space);
+            float e_span  = 1.0f - e_black;
+
+            // Markers: unity diagonal, and grey / pin verticals
+            float m_grey = (lin_to_cs(0.18f, color_space) - e_black) / e_span;
+            float m_pin  = (lin_to_cs(0.18f * _exp2f(hi_pin), color_space) - e_black) / e_span;
+            float hair   = 0.6f * th;
+
+            if (_fabs(gy - gx) < hair * 1.4142f ||
+                _fabs(gx - m_grey) < hair || _fabs(gx - m_pin) < hair) {
+                out = make_float3(c_dim, c_dim, c_dim);
+            }
+
+            // The curve. Evaluated half a pixel either side so steep
+            // sections are drawn as a continuous line.
+            float xa = e_black + (gx - 0.5f * px) * e_span;
+            float xb = e_black + (gx + 0.5f * px) * e_span;
+            float ya = contrast_shape(xa, xa, xa, color_space, hi_pin, hi_peak, hi_contrast,
+                                      fill_amount, lo_contrast, blacks, hi_rolloff, lo_rolloff).x;
+            float yb = contrast_shape(xb, xb, xb, color_space, hi_pin, hi_peak, hi_contrast,
+                                      fill_amount, lo_contrast, blacks, hi_rolloff, lo_rolloff).x;
+            ya = (ya - e_black) / e_span;
+            yb = (yb - e_black) / e_span;
+
+            if (gy >= _fminf(ya, yb) - th && gy <= _fmaxf(ya, yb) + th) {
+                out = make_float3(c_line, c_line, c_line);
+            }
+        }
+    }
+
+    return out;
 }
