@@ -127,6 +127,8 @@ Creative desaturation that blends in a black & white copy of the image, with R/G
 ### `RL_CONTRAST.dctl`
 Scene-referred contrast shaping for log footage (ACEScct, LogC3, Cineon, DaVinci Intermediate): highlight peak and contrast around an adjustable pin, soft shadow fill, shadow contrast, and blacks, plus highlight/shadow temp, tint and saturation and an optional curve overlay.
 
+<img alt="RL_CONTRAST" src="assets/contrast.png" />
+
 ### `TITLESAFE.dctl`
 Displays configurable safe area guides (action safe, title safe, center crosshair).
 
